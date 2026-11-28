@@ -4,7 +4,6 @@ use anyhow::Context;
 use clap::Parser;
 use std::{
     collections::HashMap,
-    str::FromStr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -16,7 +15,7 @@ use gilrs::GilrsBuilder;
 use schemars::schema_for;
 use thiserror::Error;
 use tracing::*;
-use zenoh::{config::Config, prelude::r#async::*};
+use zenoh::{config::Config, Session};
 
 use crate::messages::{Button, InputMessage};
 
@@ -29,11 +28,11 @@ struct Args {
 
     /// Endpoints to connect to.
     #[clap(short = 'e', long)]
-    connect: Vec<zenoh_config::EndPoint>,
+    connect: Vec<zenoh::config::EndPoint>,
 
     /// Endpoints to listen on.
     #[clap(long)]
-    listen: Vec<zenoh_config::EndPoint>,
+    listen: Vec<zenoh::config::EndPoint>,
 
     /// A configuration file.
     #[clap(short, long)]
@@ -63,6 +62,8 @@ pub fn setup_tracing(verbosity_level: u8) {
 pub enum ErrorWrapper {
     #[error("Zenoh error {0:?}")]
     ZenohError(#[from] zenoh::Error),
+    #[error("Zenoh config error {0}")]
+    ZenohConfigError(String),
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -77,29 +78,27 @@ async fn main() -> anyhow::Result<()> {
     };
 
     if !args.connect.is_empty() {
-        zenoh_config.connect.endpoints.clone_from(&args.connect);
+        set_endpoints(&mut zenoh_config, "connect/endpoints", &args.connect)?;
     }
     if !args.listen.is_empty() {
-        zenoh_config.listen.endpoints.clone_from(&args.listen);
+        set_endpoints(&mut zenoh_config, "listen/endpoints", &args.listen)?;
     }
 
     // log config
     if let Some(config) = &args.config {
         info!("Using zenoh config {:?}", config);
     }
-    if !zenoh_config.connect.endpoints.is_empty() {
-        info!("Connecting to {:?}", zenoh_config.connect.endpoints);
+    if !args.connect.is_empty() {
+        info!("Connecting to {:?}", args.connect);
     }
-    if !zenoh_config.listen.endpoints.is_empty() {
-        info!("Listening on {:?}", zenoh_config.listen.endpoints);
+    if !args.listen.is_empty() {
+        info!("Listening on {:?}", args.listen);
     }
     info!("Publishing on topic {:?}", args.topic);
     debug!("Starting zenoh session");
     let zenoh_session = zenoh::open(zenoh_config)
-        .res()
         .await
-        .map_err(ErrorWrapper::ZenohError)?
-        .into_arc();
+        .map_err(ErrorWrapper::ZenohError)?;
 
     let schema = schema_for!(InputMessage);
     info!(
@@ -111,7 +110,6 @@ async fn main() -> anyhow::Result<()> {
 
     let gamepad_publisher = zenoh_session
         .declare_publisher(args.topic)
-        .res()
         .await
         .map_err(ErrorWrapper::ZenohError)?;
 
@@ -213,24 +211,36 @@ async fn main() -> anyhow::Result<()> {
         let json = serde_json::to_string(&message_data)?;
         gamepad_publisher
             .put(json)
-            .res()
             .await
             .map_err(ErrorWrapper::ZenohError)?;
         tokio::time::sleep_until(loop_start + Duration::from_millis(args.sleep_ms)).await;
     }
 
+    zenoh_session
+        .close()
+        .await
+        .map_err(ErrorWrapper::ZenohError)?;
+
     Ok(())
 }
 
-async fn start_schema_queryable(
-    zenoh_session: Arc<Session>,
-    pub_topic: &str,
+fn set_endpoints(
+    config: &mut Config,
+    key: &str,
+    endpoints: &[zenoh::config::EndPoint],
 ) -> anyhow::Result<()> {
+    let endpoints: Vec<String> = endpoints.iter().map(|e| e.to_string()).collect();
+    config
+        .insert_json5(key, &serde_json::to_string(&endpoints)?)
+        .map_err(|e| ErrorWrapper::ZenohConfigError(e.to_string()))?;
+    Ok(())
+}
+
+async fn start_schema_queryable(zenoh_session: Session, pub_topic: &str) -> anyhow::Result<()> {
     let schema_topic = format!("{}/__schema__", pub_topic);
 
     let queryable = zenoh_session
         .declare_queryable(&schema_topic)
-        .res()
         .await
         .map_err(ErrorWrapper::ZenohError)?;
 
@@ -238,10 +248,7 @@ async fn start_schema_queryable(
         while let Ok(query) = queryable.recv_async().await {
             let schema = schema_for!(InputMessage);
             if let Ok(schema) = serde_json::to_string(&schema) {
-                if let Ok(key_expr) = KeyExpr::<'static>::from_str(&schema_topic) {
-                    let reply = Ok(Sample::new(key_expr, schema));
-                    _ = query.reply(reply).res().await;
-                }
+                _ = query.reply(&schema_topic, schema).await;
             }
         }
     });
